@@ -1,0 +1,18 @@
+*.apk
+*.zip
+*.ipa
+decompiled_src/
+real_log/
+.analysis-tools/
+DerivedData/
+*.xcuserstate
+**/xcuserdata/
+dist/
+ios_client/build/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Keep only the offline reference required by CI, never raw device/bugreport data.
+analysis/*
+!analysis/protocol_reference.py

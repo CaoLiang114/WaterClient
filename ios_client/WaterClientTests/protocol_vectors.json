@@ -1,0 +1,160 @@
+{
+  "forms": [
+    {
+      "fields": [
+        [
+          "tel",
+          "13800138000"
+        ],
+        [
+          "empty",
+          ""
+        ]
+      ],
+      "now": 1700000000000,
+      "token": null,
+      "userID": null,
+      "sign": "13694e4b28e82c213b9bf83b055b50eac8899881133f50255e240c2889e56589",
+      "body": "tel=13800138000&empty=&dateTime=1700000000000&platform=Android&nversion=3.2.0&sign=13694e4b28e82c213b9bf83b055b50eac8899881133f50255e240c2889e56589"
+    },
+    {
+      "fields": [
+        [
+          "a b",
+          "中 &+!*'()~"
+        ],
+        [
+          "Z",
+          "2"
+        ],
+        [
+          "z",
+          "1"
+        ],
+        [
+          "sign",
+          "discard"
+        ],
+        [
+          "Sign",
+          "kept"
+        ]
+      ],
+      "now": 1700000000000,
+      "token": "synthetic-token",
+      "userID": "42",
+      "sign": "049db50ac877c622aeb9ff0dd46cfaf1a97aec583585f1095ad5460bfdae7fd7",
+      "body": "a%20b=%E4%B8%AD%20%26%2B!*'()~&Z=2&z=1&sign=049db50ac877c622aeb9ff0dd46cfaf1a97aec583585f1095ad5460bfdae7fd7&Sign=kept&dateTime=1700000000000&platform=Android&nversion=3.2.0&token=synthetic-token&userId=42"
+    },
+    {
+      "fields": [
+        [
+          "platform",
+          "iOS"
+        ],
+        [
+          "nversion",
+          "0"
+        ],
+        [
+          "dateTime",
+          "0"
+        ],
+        [
+          "token",
+          "old"
+        ],
+        [
+          "userId",
+          "old"
+        ],
+        [
+          "linkOrder",
+          "A801A9"
+        ]
+      ],
+      "now": 1700000000000,
+      "token": "synthetic-token",
+      "userID": "42",
+      "sign": "3a55afd21d155929368547f24893c4e03d5f3bbf50fab451d12690f8ac3fbf54",
+      "body": "platform=Android&nversion=3.2.0&dateTime=1700000000000&token=synthetic-token&userId=42&linkOrder=A801A9&sign=3a55afd21d155929368547f24893c4e03d5f3bbf50fab451d12690f8ac3fbf54"
+    }
+  ],
+  "canonical": [
+    {
+      "strings": [],
+      "hex": ""
+    },
+    {
+      "strings": [
+        "a",
+        "水"
+      ],
+      "hex": "000000016100000003E6B0B4"
+    },
+    {
+      "strings": [
+        "",
+        "🙂",
+        "A\u0000B"
+      ],
+      "hex": "0000000000000004F09F998200000003410042"
+    },
+    {
+      "strings": [
+        "UE-REGISTER-1",
+        "42",
+        "3c469e9d6c5875d37a43f353d4f88e61fcf812c66eee3457465a40b0da4153e0",
+        "key",
+        "challenge",
+        "1700000000000",
+        "nonce"
+      ],
+      "hex": "0000000D55452D52454749535445522D310000000234320000004033633436396539643663353837356433376134336633353364346638386536316663663831326336366565653334353734363561343062306461343135336530000000036B6579000000096368616C6C656E67650000000D31373030303030303030303030000000056E6F6E6365"
+    }
+  ],
+  "request": {
+    "token": "synthetic-token",
+    "keyID": "key-42",
+    "path": "/ue/app/device/endEquipment",
+    "body": "a%20b=%E4%B8%AD%20%26%2B!*'()~&Z=2&z=1&sign=049db50ac877c622aeb9ff0dd46cfaf1a97aec583585f1095ad5460bfdae7fd7&Sign=kept&dateTime=1700000000000&platform=Android&nversion=3.2.0&token=synthetic-token&userId=42",
+    "timestamp": "1700000000000",
+    "nonce": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+    "requestID": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+    "hex": "0000000C55452D524551554553542D310000004066303665313934646539643261643439353736623430316536383930616238333566363565353232633235616161626238613438653935613031383663666561000000066B65792D343200000004504F53540000001B2F75652F6170702F6465766963652F656E6445717569706D656E740000004065336230633434323938666331633134396166626634633839393666623932343237616534316534363439623933346361343935393931623738353262383535000000216170706C69636174696F6E2F782D7777772D666F726D2D75726C656E636F6465640000000D31373030303030303030303030000000204E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E4E000000205252525252525252525252525252525252525252525252525252525252525252000000000000004065363232386638373330303835366465303661316630306333383862366263363034613431383765303164346562346531343461353162616638633435326635"
+  },
+  "repairs": [
+    {
+      "input": "01A9",
+      "output": "A801A9"
+    },
+    {
+      "input": "01AA",
+      "output": "01AA"
+    },
+    {
+      "input": "A801A9",
+      "output": "A801A9"
+    },
+    {
+      "input": "0100A9",
+      "output": "A80100A9"
+    },
+    {
+      "input": "01A81",
+      "output": "A801A81"
+    },
+    {
+      "input": "01GG",
+      "output": "01GG"
+    },
+    {
+      "input": "01",
+      "output": "01"
+    },
+    {
+      "input": "",
+      "output": ""
+    }
+  ]
+}

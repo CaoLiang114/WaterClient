@@ -1,0 +1,45 @@
+name: WaterClient
+options:
+  deploymentTarget:
+    iOS: '16.0'
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    SWIFT_STRICT_CONCURRENCY: minimal
+    IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: '1,2'
+targets:
+  WaterClient:
+    type: application
+    platform: iOS
+    sources:
+      - path: WaterClient
+        excludes: [Info.plist]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: xin.uyxy.MinimalWater
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: WaterClient/Info.plist
+  WaterClientTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: WaterClientTests
+        excludes: [protocol_vectors.json]
+      - path: WaterClientTests/protocol_vectors.json
+        buildPhase: resources
+    dependencies:
+      - target: WaterClient
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: xin.uyxy.MinimalWater.Tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  WaterClient:
+    build:
+      targets:
+        WaterClient: all
+    test:
+      targets: [WaterClientTests]

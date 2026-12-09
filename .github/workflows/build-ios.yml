@@ -1,0 +1,70 @@
+name: Build iOS and IPA
+
+on:
+  push:
+    paths: ['ios_client/**', 'PROTOCOL_SPEC.md', 'analysis/protocol_reference.py', '.github/workflows/build-ios.yml', '.gitattributes']
+  pull_request:
+    paths: ['ios_client/**', 'PROTOCOL_SPEC.md', 'analysis/protocol_reference.py', '.github/workflows/build-ios.yml', '.gitattributes']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      SWIFT_VERSION: '5.0'
+      SWIFT_STRICT_CONCURRENCY: minimal
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Run all 15 offline XCTest cases
+        run: bash ios_client/tools/ci_test.sh
+
+      - name: Build unsigned Release for iPhone and iPad
+        run: |
+          xcodebuild \
+            -project ios_client/WaterClient.xcodeproj \
+            -scheme WaterClient \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios_client/build/Device \
+            SWIFT_VERSION=5.0 \
+            SWIFT_STRICT_CONCURRENCY=minimal \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package WaterClient.ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -R ios_client/build/Device/Build/Products/Release-iphoneos/WaterClient.app dist/Payload/
+          (cd dist && /usr/bin/zip -qry WaterClient.ipa Payload)
+          /usr/bin/unzip -t dist/WaterClient.ipa
+          shasum -a 256 dist/WaterClient.ipa > dist/WaterClient.ipa.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WaterClient-ipa
+          path: |
+            dist/WaterClient.ipa
+            dist/WaterClient.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WaterClientTests
+          path: |
+            ios_client/build/WaterClientTests-*.xcresult
+            ios_client/build/test-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
