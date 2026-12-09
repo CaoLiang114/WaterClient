@@ -28,10 +28,13 @@ xcodebuild test \
   SWIFT_STRICT_CONCURRENCY=minimal
 xcrun xcresulttool get test-results summary --path "$WATER_TEST_RESULTS" > build/test-summary.json
 python3 -c '
-import json
+import json,re
+from pathlib import Path
 with open("build/test-summary.json") as stream: summary=json.load(stream)
-assert summary["passedTests"] == 15, summary
+expected=sum(len(re.findall(r"\bfunc\s+test\w+\s*\(", path.read_text())) for path in Path("WaterClientTests").glob("*.swift"))
+assert expected > 0
+assert summary["passedTests"] == expected, summary
 assert summary["failedTests"] == 0, summary
 assert summary["skippedTests"] == 0, summary
-print("Verified all 15 XCTest cases passed")
+print(f"Verified all {expected} XCTest cases passed")
 '

@@ -16,7 +16,7 @@ xcodebuild build -project WaterClient.xcodeproj -scheme WaterClient \
 bash tools/ci_test.sh
 ```
 
-仓库含 `.github/workflows/build-ios.yml`，在 macOS 15 runner 运行全部 15 个 XCTest，校验测试计数，再执行真机 Release 无签名构建并打包 `WaterClient.ipa`。工作流与工程均固定 Swift 5.0 / minimal 并发检查。CI 不需要服务端账号，不连接真实水表。`project.yml` 是可选的 XcodeGen 描述；也可用 Python 标准库执行 `python3 tools/generate_project.py` 重建已提交的 `.xcodeproj`。添加 Swift 测试或源码后运行该生成器，使工程文件保持同步。
+仓库含 `.github/workflows/build-ios.yml`，在 macOS 15 runner 运行全部 XCTest，按测试源码中的用例数量核验通过计数，再执行真机 Release 无签名构建并打包 `WaterClient.ipa`。工作流与工程均固定 Swift 5.0 / minimal 并发检查。CI 不需要服务端账号，不连接真实水表。`project.yml` 是可选的 XcodeGen 描述；也可用 Python 标准库执行 `python3 tools/generate_project.py` 重建已提交的 `.xcodeproj`。添加 Swift 测试或源码后运行该生成器，使工程文件保持同步。
 
 Actions 成功后下载 `WaterClient-ipa` 构件，包含 IPA 和 SHA-256。该 IPA 未签名，需通过侧载工具或自己的 Apple 开发证书重新签名后安装；不能直接安装到普通 iPhone。构件保留 14 天。
 
@@ -57,7 +57,9 @@ HNH 正常链为初始化 → 握手 → 查旧账 → `_8` 读状态 → 必要
 
 增强签名失效会重新登记公钥；下单/结算请求不会因 4601–4606 自动重放。下单响应缺少开阀帧时，仅在旧订单已确认结清并清理后允许下一轮前台下单，最多五轮。网络超时不代表请求未执行，保留订单意图供查询恢复。结算只对服务器明确返回“网络开小差”且 15 秒内失败的情况按协议最多重试三次；传输超时不盲目重试。
 
-云端已结算而清零失败时，落盘状态为 `cleanupPending`，恢复只重新连接、查占用和清零，不再次调用 `endEquipment/useEquipment`。若云端返回 2001，立即停止设备指令并保留占用详情。查不到未结账单、订单身份不匹配或交易文件损坏时，保留记录并阻止新预扣，不能据此推断退款成功。账单依据 `queryId` 查询，绝不以 `orderNum` 代替。未闭环交易存在时禁用退出登录。
+主动结账通知先同步落盘；当前 BLE 会话仍有效时，复用当前握手回包直接查询一次未结账单，再提交保存的结账帧，随后清零/收尾，不调用初始化接口、不重新握手、不重复写 `_4`。重复通知会合并；查询过程中到达的主动结账帧也优先使用。云端订单上下文采用 `listBillingDetailSettlement[0]` 的非空字段，兼容嵌套 `data` 和数值字段，再回退云端顶层字段与本地值，不因订单号变化中断。已保存完整结账帧与订单标识时，即使列表为空，也将该上下文交给 `endEquipment` 确认，不再重复关阀。
+
+只有会话失效或 HNH 拒绝关阀且没有已保存的结账帧时才重建 fresh-session；每轮最多三次，自动恢复共享同一计数，耗尽后停止请求并提示手动检查，用户手动重试才开启新一轮。云端已结算而清零失败时，落盘状态为 `cleanupPending`，恢复只查占用和清零；仅在连接失效时重连，不再次调用 `endEquipment/useEquipment`。若云端返回 2001，立即停止设备指令并保留占用详情。缺少结账帧与可用订单上下文或交易文件损坏时，保留记录并阻止新预扣。账单依据 `queryId` 查询，绝不以 `orderNum` 代替。未闭环交易存在时禁用退出登录。
 
 `endEquipment` 成功与实际到账仍需核对服务器账单；未知的服务端幂等性和不存在的固定 `refundAmount` 字段没有被假定。当前协议没有证明后台心跳、BLE 分片或所有 Notify 的请求关联字段，因此客户端保持前台，使用已还原的串行收发行为；超过 CoreBluetooth 单帧写入上限会停止发送。
 
@@ -72,4 +74,4 @@ python3 tools/protocol_vectors.py --check
 
 已在 GitHub Actions 的 `macos-15` / Xcode 16.4（16F6）环境完成编译：15/15 XCTest 通过，真机 Release 使用 iPhoneOS 18.5 SDK 构建成功，最低系统仍为 iOS 16.0，并生成无签名 IPA。[首次成功的完整 CI 记录](https://github.com/CaoLiang114/WaterClient/actions/runs/48328839346)包含测试与构建结果；后续提交请查看仓库 Actions 的最新运行及构件。
 
-Windows 本地还完成了 Python 参考向量与 Swift 语法检查。尚未向生产接口发请求或操控真实水表；安装需重新签名，真实 BLE 回包、服务器当前增强签名策略及结算到账仍需使用有权使用的账号与水表验证。模拟测试不能替代这些实测。
+Windows 本地还完成了 Python 参考向量与 Swift 语法检查。用户真机已验证登录、公钥登记、蓝牙名称匹配、历史旧单结算、下单及开阀；本次关水修复新增了主动通知、云端订单覆盖、保存帧复用和三次恢复上限的回归用例。新 IPA 需重新签名安装，并再次验证关水、清零及到账。模拟测试不能替代这些实测。

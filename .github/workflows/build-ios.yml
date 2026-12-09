@@ -23,7 +23,7 @@ jobs:
       - name: Xcode version
         run: xcodebuild -version
 
-      - name: Run all 15 offline XCTest cases
+      - name: Run all offline XCTest cases
         run: bash ios_client/tools/ci_test.sh
 
       - name: Build unsigned Release for iPhone and iPad

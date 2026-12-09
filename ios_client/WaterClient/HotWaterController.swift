@@ -18,6 +18,12 @@ import Combine
     private var disconnectedDuringOperation = false
     private var automaticRecoveryUsed = false
     private var billOwner = ""
+    private var freshSessionAttempts = 0
+    private var settlementRequested = false
+    private var settlementScheduled = false
+    private struct FreshSessionLimit: LocalizedError {
+        var errorDescription: String? { "fresh-session 恢复已达到 3 次上限，已停止自动请求；请手动检查水表与蓝牙状态后重试" }
+    }
 
     init(api: WaterAPI, ble: WaterBLE, storage: TransactionStorage = FileTransactionStore(), log: DiagnosticLog) {
         self.api = api; self.ble = ble; self.storage = storage; self.log = log
@@ -61,9 +67,16 @@ import Combine
         guard !busy else { return }
         busy = true; errorMessage = nil; disconnectedDuringOperation = false
         do { _ = try requireAccount(); try await action() }
-        catch { errorMessage = error.localizedDescription; status = "操作未完成，已保留交易记录"; log.add("流程 × \(error.localizedDescription)") }
+        catch {
+            if error is FreshSessionLimit {
+                automaticRecoveryUsed = true; disconnectedDuringOperation = false; settlementRequested = false
+            }
+            errorMessage = error.localizedDescription; status = "操作未完成，已保留交易记录"; log.add("流程 × \(error.localizedDescription)")
+        }
         busy = false
-        if disconnectedDuringOperation, pending != nil {
+        if settlementRequested {
+            scheduleSettlement()
+        } else if disconnectedDuringOperation, pending != nil {
             disconnectedDuringOperation = false
             scheduleRecovery()
         }
@@ -71,13 +84,28 @@ import Combine
     private func scheduleRecovery() {
         guard !automaticRecoveryUsed else { return }
         automaticRecoveryUsed = true
-        Task { await self.recover() }
+        Task { await self.recover(automatic: true) }
+    }
+    private func scheduleSettlement() {
+        guard let transaction = pending, !transaction.cloudSettled,
+              ProtocolCodec.acceptsSettlement(transaction.balanceFrame, vendor: transaction.context.vendor) else {
+            settlementRequested = false; return
+        }
+        let id = transaction.id
+        guard settlementRequested, !busy, !settlementScheduled else { return }
+        settlementScheduled = true
+        Task {
+            self.settlementScheduled = false
+            guard self.pending?.id == id, !self.busy else { self.scheduleSettlement(); return }
+            self.settlementRequested = false
+            await self.recover(automatic: true)
+        }
     }
     func restoreIfNeeded() async {
         guard let transaction = pending, api.account?.userID == transaction.userID,
               launchRecoveryID != transaction.id else { return }
         launchRecoveryID = transaction.id
-        await recover()
+        await recover(automatic: true)
     }
     func loadDevices() async {
         await perform {
@@ -128,18 +156,22 @@ import Combine
     }
     private func commands(_ payload: JSON) -> [String: String] {
         var result: [String: String] = [:]
-        for key in payload.keys where key.hasPrefix("linkOrder_") {
-            let value = payload.text(key)
+        for key in Set(payload.keys).union(payload.object("data").keys) where key.hasPrefix("linkOrder_") {
+            let value = payload.valueText(key)
             if !value.isEmpty { result[key] = value }
         }
         return result
     }
+    private func settlementRows(_ payload: JSON) -> [JSON] {
+        let rows = payload.objects("listBillingDetailSettlement")
+        return rows.isEmpty ? payload.object("data").objects("listBillingDetailSettlement") : rows
+    }
     private func update(_ transaction: inout PendingTransaction, payload: JSON, takeOrder: Bool) {
         transaction.commands = commands(payload)
         guard takeOrder else { return }
-        let row = payload.objects("listBillingDetailSettlement").first ?? [:]
+        let row = settlementRows(payload).first ?? [:]
         for key in ["tableName", "orderNum", "queryId"] {
-            let value = row.text(key).isEmpty ? payload.valueText(key) : row.text(key)
+            let value = row.valueText(key).isEmpty ? payload.valueText(key) : row.valueText(key)
             if !value.isEmpty {
                 switch key {
                 case "tableName": transaction.tableName = value
@@ -165,6 +197,7 @@ import Combine
     func start() async {
         await perform {
             guard pending == nil else { throw ClientError.invalid("存在未闭环订单，请先结束结算/异常补单") }
+            freshSessionAttempts = 0
             guard let selected else { throw ClientError.invalid("请选择水表") }
             let context = try await initialize(selected, onlyClose: false)
             var back = try await handshake(context)
@@ -211,7 +244,7 @@ import Combine
         var back = initialBack
         for round in 0...5 {
             let payload = try await query(context, back: back)
-            let outstanding = !payload.objects("listBillingDetailSettlement").isEmpty
+            let outstanding = !settlementRows(payload).isEmpty
             if outstanding && round >= (context.vendor == .hnh ? 3 : 5) {
                 throw ClientError.invalid("历史账单仍未闭环，达到自检上限，请核对账单")
             }
@@ -237,8 +270,10 @@ import Combine
 
     func stop() async {
         await perform {
+            freshSessionAttempts = 0
             guard var transaction = pending else { try await closeOnly(); return }
             if transaction.cloudSettled { try await cleanupRecovery(&transaction); return }
+            if !transaction.balanceFrame.isEmpty { try await recoverTransaction(); return }
             guard transaction.hasOrder, transaction.stage == .inUse,
                   ble.isReady, ble.connectedDeviceID == transaction.context.device.id else {
                 try await recoverTransaction(); return
@@ -247,15 +282,14 @@ import Combine
             let frame = try await ble.send(command("linkOrder_4", in: transaction))
             if transaction.context.vendor == .hnh && !frame.hasPrefix("A80410") && !frame.hasPrefix("A80808") {
                 log.add("SETTLE_DEV_REFUSED，转 fresh-session 恢复")
-                ble.disconnect(); try await recoverTransaction(); return
+                try await recoverTransaction(forceFreshSession: true); return
             }
             if frame.hasPrefix("A80808"), transaction.context.vendor == .hnh {
                 try recordFrame(frame, transaction: &transaction, hasOutstanding: true)
                 let payload = try await query(transaction.context, back: transaction.handshakeBack)
-                let found = payload.objects("listBillingDetailSettlement").contains {
-                    $0.text("tableName") == transaction.tableName && $0.text("orderNum") == transaction.orderNumber
-                }
-                if !found {
+                update(&transaction, payload: payload, takeOrder: true)
+                try persist(transaction)
+                if settlementRows(payload).isEmpty {
                     try recordFrame(frame, transaction: &transaction, hasOutstanding: false)
                     try await clearHNH(&transaction)
                     await refreshBill(transaction.queryID)
@@ -267,8 +301,9 @@ import Combine
             try await finish(&transaction)
         }
     }
-    func recover() async {
+    func recover(automatic: Bool = false) async {
         await perform {
+            if !automatic { freshSessionAttempts = 0 }
             if pending == nil { try await closeOnly() }
             else { try await recoverTransaction() }
         }
@@ -280,43 +315,67 @@ import Combine
         _ = try await closeHistory(context, back: back, firstBack: back, onlyClose: true)
         status = "未结账查询/清理已完成；金额以账单为准"
     }
-    private func recoverTransaction(readStatus: Bool = false) async throws {
+    private func adoptStoredFrame(_ transaction: inout PendingTransaction) {
+        guard let stored = pending, stored.id == transaction.id, !transaction.cloudSettled,
+              ProtocolCodec.acceptsSettlement(stored.balanceFrame, vendor: transaction.context.vendor) else { return }
+        transaction.balanceFrame = stored.balanceFrame
+        transaction.settlementHandshake = stored.settlementHandshake
+        transaction.stage = .closing
+    }
+    private func prepareSession(_ transaction: inout PendingTransaction, forceFresh: Bool = false) async throws {
+        adoptStoredFrame(&transaction)
+        let live = ble.isReady && ble.connectedDeviceID == transaction.context.device.id && !transaction.handshakeBack.isEmpty
+        if live && (!forceFresh || ProtocolCodec.acceptsSettlement(transaction.balanceFrame, vendor: transaction.context.vendor)) { return }
+        guard freshSessionAttempts < 3 else { throw FreshSessionLimit() }
+        freshSessionAttempts += 1
+        log.add("fresh-session \(freshSessionAttempts)/3")
+        if forceFresh { ble.disconnect() }
+        let context = try await initialize(transaction.context.device, onlyClose: true)
+        transaction.context = context
+        transaction.handshakeBack = try await handshake(context)
+        if context.vendor == .xinna { transaction.firstHandshakeBack = transaction.handshakeBack }
+        try persist(transaction)
+    }
+    private func recoverTransaction(readStatus: Bool = false, forceFreshSession: Bool = false) async throws {
         guard var transaction = pending else { return }
         if transaction.stage == .settled { try complete(transaction); return }
         if transaction.cloudSettled { try await cleanupRecovery(&transaction); return }
         status = "恢复未闭环交易…"
-        let context = try await initialize(transaction.context.device, onlyClose: true)
-        let back = try await handshake(context)
-        transaction.context = context; transaction.handshakeBack = back
-        if context.vendor == .xinna { transaction.firstHandshakeBack = back }
-        let payload = try await query(context, back: back)
-        let rows = payload.objects("listBillingDetailSettlement")
-        if rows.isEmpty {
-            try persist(transaction)
-            await refreshBill(transaction.queryID)
-            throw ClientError.invalid("云端未查到未结账单。无法据此确认退款，已保留记录；请核对最近账单后再处理")
-        }
-        if transaction.hasOrder {
-            guard let row = rows.first(where: { $0.text("orderNum") == transaction.orderNumber && $0.text("tableName") == transaction.tableName }) else {
-                throw ClientError.invalid("云端未结订单与本地订单不符，已停止，避免结错账")
-            }
-            var current = payload; current["listBillingDetailSettlement"] = [row]
-            update(&transaction, payload: current, takeOrder: true)
-        } else {
-            guard rows.count == 1 else { throw ClientError.invalid("下单结果不明且存在多笔未结订单，请先核对订单") }
+        var fresh = forceFreshSession
+        while true {
+            try await prepareSession(&transaction, forceFresh: fresh)
+            let context = transaction.context
+            let payload = try await query(context, back: transaction.handshakeBack)
+            adoptStoredFrame(&transaction)
             update(&transaction, payload: payload, takeOrder: true)
+            if settlementRows(payload).isEmpty && !(transaction.hasOrder && ProtocolCodec.acceptsSettlement(transaction.balanceFrame, vendor: context.vendor)) {
+                try persist(transaction)
+                await refreshBill(transaction.queryID)
+                throw ClientError.invalid("云端未查到未结账单且没有完整结账上下文，已保留记录；请核对账单后再处理")
+            }
+            guard transaction.hasOrder else { throw ClientError.invalid("恢复查询未提供订单标识") }
+            if !transaction.balanceFrame.isEmpty && transaction.settlementHandshake.isEmpty {
+                transaction.settlementHandshake = context.vendor == .xinna ? transaction.firstHandshakeBack : transaction.handshakeBack
+            }
+            try persist(transaction)
+            if transaction.balanceFrame.isEmpty {
+                transaction.stage = .closing; try persist(transaction)
+                let key = readStatus ? (context.vendor == .hnh ? "linkOrder_8" : "linkOrder_2")
+                    : (context.vendor == .xinna && transaction.commands["linkOrder_4"] == nil ? "linkOrder_2" : "linkOrder_4")
+                let frame = try await ble.send(command(key, in: transaction))
+                adoptStoredFrame(&transaction)
+                if transaction.balanceFrame.isEmpty {
+                    if context.vendor == .hnh && !frame.hasPrefix("A80410") && !frame.hasPrefix("A80808") {
+                        log.add("SETTLE_DEV_REFUSED \(frame)，尝试有限 fresh-session 恢复")
+                        fresh = true; continue
+                    }
+                    try recordFrame(frame, transaction: &transaction, hasOutstanding: true)
+                }
+            }
+            try await settle(&transaction)
+            try await finish(&transaction)
+            return
         }
-        guard transaction.hasOrder else { throw ClientError.invalid("恢复查询未提供订单标识") }
-        try persist(transaction)
-        if transaction.balanceFrame.isEmpty {
-            transaction.stage = .closing; try persist(transaction)
-            let key = readStatus ? (context.vendor == .hnh ? "linkOrder_8" : "linkOrder_2")
-                : (context.vendor == .xinna && transaction.commands["linkOrder_4"] == nil ? "linkOrder_2" : "linkOrder_4")
-            let frame = try await ble.send(command(key, in: transaction))
-            try recordFrame(frame, transaction: &transaction, hasOutstanding: true)
-        }
-        try await settle(&transaction)
-        try await finish(&transaction)
     }
     private func recordFrame(_ frame: String, transaction: inout PendingTransaction, hasOutstanding: Bool) throws {
         _ = try ProtocolCodec.decodeHex(frame)
@@ -353,16 +412,9 @@ import Combine
         }
     }
     private func cleanupRecovery(_ transaction: inout PendingTransaction) async throws {
-        let context = try await initialize(transaction.context.device, onlyClose: true)
-        transaction.context = context
-        transaction.handshakeBack = try await handshake(context)
-        // Refresh occupancy and commands, while retaining the settled order and original settlement frame.
-        let payload = try await query(context, back: transaction.handshakeBack)
-        let rows = payload.objects("listBillingDetailSettlement")
-        guard rows.isEmpty || (transaction.hasOrder && rows.allSatisfy({
-            $0.text("orderNum") == transaction.orderNumber && $0.text("tableName") == transaction.tableName
-        })) else { throw ClientError.invalid("水表存在其他未结订单，停止清零以免干扰其他交易") }
-        transaction.commands = commands(payload)
+        try await prepareSession(&transaction)
+        let payload = try await query(transaction.context, back: transaction.handshakeBack)
+        update(&transaction, payload: payload, takeOrder: true)
         try persist(transaction)
         try await finish(&transaction)
     }
@@ -412,10 +464,13 @@ import Combine
         guard var transaction = pending, !transaction.cloudSettled,
               [.inUse, .closing].contains(transaction.stage),
               ProtocolCodec.acceptsSettlement(frame, vendor: transaction.context.vendor) else { return }
+        guard !ProtocolCodec.acceptsSettlement(transaction.balanceFrame, vendor: transaction.context.vendor) else { return }
         do {
+            transaction.stage = .closing
             try recordFrame(frame, transaction: &transaction, hasOutstanding: true)
             log.add("主动结账通知已落盘，先查未结再结算")
-            if !busy { Task { await self.recover() } }
+            settlementRequested = true
+            scheduleSettlement()
         } catch { errorMessage = error.localizedDescription }
     }
     private func receivedCommandResponse(sent: String, frame: String) throws {
