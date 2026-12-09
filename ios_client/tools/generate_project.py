@@ -25,20 +25,20 @@ def generate():
     for group in ('WaterClient', 'WaterClientTests'):
         refs, builds = [], []
         for path in sorted((ROOT / group).glob('*')):
-            if path.suffix not in ('.swift', '.json', '.plist'):
+            if path.suffix not in ('.swift', '.json', '.plist', '.xcassets'):
                 continue
             key = str(path.relative_to(ROOT)).replace('\\', '/')
-            kind = {'.swift': 'sourcecode.swift', '.json': 'text.json', '.plist': 'text.plist.xml'}[path.suffix]
+            kind = {'.swift': 'sourcecode.swift', '.json': 'text.json', '.plist': 'text.plist.xml', '.xcassets': 'folder.assetcatalog'}[path.suffix]
             refs.append(add(key, 'PBXFileReference', f'lastKnownFileType = {kind}; path = {quote(path.name)}; sourceTree = "<group>"; '))
-            if path.suffix in ('.swift', '.json'):
+            if path.suffix in ('.swift', '.json', '.xcassets'):
                 builds.append((path.suffix, add('build:' + key, 'PBXBuildFile', f'fileRef = {ident(key)}; ')))
         source_refs[group] = builds
         add('group:' + group, 'PBXGroup', f'children = ({", ".join(refs)},); path = {group}; sourceTree = "<group>"; ')
 
     for target, product, kind in [('WaterClient', 'WaterClient.app', 'wrapper.application'), ('WaterClientTests', 'WaterClientTests.xctest', 'wrapper.cfbundle')]:
         add('product:' + target, 'PBXFileReference', f'explicitFileType = {kind}; includeInIndex = 0; path = {product}; sourceTree = BUILT_PRODUCTS_DIR; ')
-        for phase, isa, extension in [('sources', 'PBXSourcesBuildPhase', '.swift'), ('resources', 'PBXResourcesBuildPhase', '.json'), ('frameworks', 'PBXFrameworksBuildPhase', None)]:
-            files = [ref for ext, ref in source_refs[target] if ext == extension]
+        for phase, isa, extensions in [('sources', 'PBXSourcesBuildPhase', ('.swift',)), ('resources', 'PBXResourcesBuildPhase', ('.json', '.xcassets')), ('frameworks', 'PBXFrameworksBuildPhase', ())]:
+            files = [ref for ext, ref in source_refs[target] if ext in extensions]
             add(target + ':' + phase, isa, f'buildActionMask = 2147483647; files = ({", ".join(files)}{"," if files else ""}); runOnlyForDeploymentPostprocessing = 0; ')
 
     add('proxy', 'PBXContainerItemProxy', f'containerPortal = {ident("project")}; proxyType = 1; remoteGlobalIDString = {ident("target:WaterClient")}; remoteInfo = WaterClient; ')
@@ -63,6 +63,7 @@ def generate():
                                     BUNDLE_LOADER='$(TEST_HOST)')
                 else:
                     settings.update(INFOPLIST_FILE='WaterClient/Info.plist', GENERATE_INFOPLIST_FILE='NO',
+                                    ASSETCATALOG_COMPILER_APPICON_NAME='AppIcon',
                                     CURRENT_PROJECT_VERSION='1', MARKETING_VERSION='1.0')
             body = ' '.join(f'{key} = {quote(value)};' for key, value in settings.items())
             add(owner + ':' + config, 'XCBuildConfiguration', f'buildSettings = {{{body}}}; name = {config}; ')

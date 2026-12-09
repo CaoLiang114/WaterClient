@@ -22,6 +22,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: xin.uyxy.MinimalWater
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: WaterClient/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   WaterClientTests:
     type: bundle.unit-test
     platform: iOS
