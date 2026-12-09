@@ -70,4 +70,6 @@ python3 tools/protocol_vectors.py --check
 
 测试向量包含文档 SHA-256 常量、稳定大小写排序/空值/公共字段覆盖、Unicode 与保留字符表单编码、canonical、完整增强请求签名消息以及 HNH 缺头 XOR 修复。Swift XCTest 还覆盖持久私钥与 DER/SPKI 验签、无真实网络的 enrollment→policy→challenge→register、120 秒时钟校准、4602 重绑、拒绝重定向、HNH/欣纳开关水、落盘失败、结算超时、清零失败、崩溃恢复及占用停止。
 
-本次生成环境是 Windows，已运行 Python 参考向量和 Swift 语法解析，未运行 Apple SDK 类型检查、`xcodebuild` 或 XCTest，也未向生产接口发请求、未操控真实水表。macOS CI 文件已准备，尚未触发。首次实际使用需要在 Mac 构建并运行测试，再用有权使用的账号与水表验证 BLE 回包和服务器当前增强签名策略；模拟测试不能替代这些实测。
+已在 GitHub Actions 的 `macos-15` / Xcode 16.4（16F6）环境完成编译：15/15 XCTest 通过，真机 Release 使用 iPhoneOS 18.5 SDK 构建成功，最低系统仍为 iOS 16.0，并生成无签名 IPA。[首次成功的完整 CI 记录](https://github.com/CaoLiang114/WaterClient/actions/runs/48328839346)包含测试与构建结果；后续提交请查看仓库 Actions 的最新运行及构件。
+
+Windows 本地还完成了 Python 参考向量与 Swift 语法检查。尚未向生产接口发请求或操控真实水表；安装需重新签名，真实 BLE 回包、服务器当前增强签名策略及结算到账仍需使用有权使用的账号与水表验证。模拟测试不能替代这些实测。
