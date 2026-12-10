@@ -30,7 +30,7 @@ import SwiftUI
         NavigationStack {
             if api.account == nil { LoginView(api: api) }
             else if api.account?.needsSchool == true { SchoolView(api: api) }
-            else { DeviceListView(api: api, ble: ble, water: water, log: log) }
+            else { RemoteHomeView(api: api, ble: ble, water: water, log: log) }
         }
         .task(id: api.account) {
             guard let account = api.account, !account.needsSchool else { return }
