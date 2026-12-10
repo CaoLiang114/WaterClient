@@ -11,6 +11,90 @@ private enum PureTheme {
     static let warmOrange = Color(red: 249.0 / 255.0, green: 115.0 / 255.0, blue: 22.0 / 255.0)
     static let coolCyan = Color(red: 56.0 / 255.0, green: 189.0 / 255.0, blue: 248.0 / 255.0)
     static let lastDeviceKey = "pureue.lastSelectedDeviceID"
+    static let hiddenDevicesKey = "pureue.hiddenDeviceIDs"
+    static let customDevicesKey = "pureue.customDevices"
+}
+
+@MainActor
+final class MeterLibraryStore: ObservableObject {
+    @Published var selectedDeviceID: String?
+    @Published private(set) var hiddenDeviceIDs: Set<String>
+    @Published private(set) var customDevices: [WaterDevice]
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.selectedDeviceID = defaults.string(forKey: PureTheme.lastDeviceKey)
+        self.hiddenDeviceIDs = Set(defaults.stringArray(forKey: PureTheme.hiddenDevicesKey) ?? [])
+        if let data = defaults.data(forKey: PureTheme.customDevicesKey),
+           let decoded = try? JSONDecoder().decode([WaterDevice].self, from: data) {
+            self.customDevices = decoded
+        } else {
+            self.customDevices = []
+        }
+    }
+
+    func visibleDevices(from serverDevices: [WaterDevice]) -> [WaterDevice] {
+        let filtered = (serverDevices + customDevices).filter { !hiddenDeviceIDs.contains($0.id) }
+        return deduplicated(filtered)
+    }
+
+    func allPickableDevices(from serverDevices: [WaterDevice]) -> [WaterDevice] {
+        deduplicated(serverDevices + customDevices)
+    }
+
+    func activeDevice(from serverDevices: [WaterDevice], pending: PendingTransaction?) -> WaterDevice? {
+        if let pending { return pending.context.device }
+        let list = visibleDevices(from: serverDevices)
+        if let selectedDeviceID, let matched = list.first(where: { $0.id == selectedDeviceID }) {
+            return matched
+        }
+        return list.first
+    }
+
+    func addOrSelect(_ device: WaterDevice, serverDevices: [WaterDevice]) {
+        hiddenDeviceIDs.remove(device.id)
+        if !serverDevices.contains(where: { $0.id == device.id }) {
+            customDevices = deduplicated([device] + customDevices.filter { $0.id != device.id })
+        }
+        selectedDeviceID = device.id
+        persist()
+    }
+
+    @discardableResult
+    func delete(_ device: WaterDevice, serverDevices: [WaterDevice]) -> WaterDevice? {
+        hiddenDeviceIDs.insert(device.id)
+        customDevices.removeAll { $0.id == device.id || (!device.number.isEmpty && $0.number == device.number) }
+        let remaining = visibleDevices(from: serverDevices)
+        if selectedDeviceID == device.id || !remaining.contains(where: { $0.id == selectedDeviceID }) {
+            selectedDeviceID = remaining.first?.id
+        }
+        persist()
+        return remaining.first(where: { $0.id == selectedDeviceID }) ?? remaining.first
+    }
+
+    private func deduplicated(_ list: [WaterDevice]) -> [WaterDevice] {
+        var seenIDs = Set<String>()
+        var seenNumbers = Set<String>()
+        var result: [WaterDevice] = []
+        for item in list {
+            let idKey = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let numKey = item.number.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !idKey.isEmpty, seenIDs.insert(idKey).inserted else { continue }
+            if !numKey.isEmpty && !seenNumbers.insert(numKey).inserted { continue }
+            result.append(item)
+        }
+        return result
+    }
+
+    private func persist() {
+        defaults.set(selectedDeviceID, forKey: PureTheme.lastDeviceKey)
+        defaults.set(Array(hiddenDeviceIDs), forKey: PureTheme.hiddenDevicesKey)
+        if let encoded = try? JSONEncoder().encode(customDevices) {
+            defaults.set(encoded, forKey: PureTheme.customDevicesKey)
+        }
+    }
 }
 
 private enum Haptics {
@@ -57,7 +141,7 @@ private func friendlyErrorMessage(_ raw: String) -> String {
         return "登录状态已过期，请重新验证"
     }
     if text.contains("连接超时") {
-        return "未连接到水表，请靠近后重试"
+        return "未找到水表或连接超时，请靠近后重试"
     }
     if text.contains("请打开系统蓝牙") {
         return "请先在系统设置中打开蓝牙"
@@ -81,7 +165,6 @@ private func friendlyErrorMessage(_ raw: String) -> String {
         return "蓝牙连接已断开，订单已本地保护"
     }
 
-    // Strip raw `code=xxx msg=` protocol prefixes for user-facing surfaces
     if let msgRange = text.range(of: "msg=") {
         let after = String(text[msgRange.upperBound...])
             .components(separatedBy: "\n").first?
@@ -89,6 +172,18 @@ private func friendlyErrorMessage(_ raw: String) -> String {
         if !after.isEmpty { return after }
     }
     return text
+}
+
+private func extractBalanceText(from bill: JSON?) -> String? {
+    guard let bill else { return nil }
+    for row in bill.objects("listData") {
+        let name = row.text("name")
+        let value = row.text("text").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !value.isEmpty, (name.contains("余额") || name.contains("钱包")) {
+            return value.hasPrefix("¥") || value.hasPrefix("￥") ? value : "¥\(value)"
+        }
+    }
+    return nil
 }
 
 private extension PendingTransaction.Stage {
@@ -112,9 +207,9 @@ private struct FloatingToast: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: isWarning ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+            Image(systemName: isWarning ? "exclamationmark.circle.fill" : "info.circle.fill")
                 .font(.subheadline)
-                .foregroundStyle(isWarning ? Color.orange : Color.green)
+                .foregroundStyle(isWarning ? Color.orange : PureTheme.systemBlue)
             Text(message)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
@@ -162,17 +257,16 @@ private struct SignalBarsView: View {
     }
 }
 
-// MARK: - 1. Minimalist Remote Control Home (Single-Screen Entry)
+// MARK: - 1. Minimalist Remote Control Home (On-Demand Single-Screen Entry)
 
 @MainActor struct RemoteHomeView: View {
     private enum RemoteState {
         case noDevice
-        case searching
         case ready
+        case searching
         case connecting
         case active
         case settling
-        case unavailable
     }
 
     @ObservedObject var api: NetworkClient
@@ -180,17 +274,19 @@ private struct SignalBarsView: View {
     @ObservedObject var water: HotWaterController
     @ObservedObject var log: DiagnosticLog
 
+    @StateObject private var library = MeterLibraryStore()
     @State private var showDeviceSheet = false
     @State private var showProfileSheet = false
-    @State private var scanTimedOut = false
-    @State private var scanTimerTask: Task<Void, Never>?
     @State private var flowStartedAt: Date?
     @State private var breathing = false
+    @State private var inlineHint: String?
+    @State private var inlineHintIsError = false
     @State private var toastMessage: String?
+    @State private var toastIsWarning = true
     @State private var toastTask: Task<Void, Never>?
 
     private var currentDevice: WaterDevice? {
-        water.selected ?? water.pending?.context.device ?? water.devices.first
+        library.activeDevice(from: water.devices, pending: water.pending)
     }
 
     private var parsedName: (area: String?, room: String) {
@@ -199,36 +295,9 @@ private struct SignalBarsView: View {
         return parseMeterName(display)
     }
 
-    private func nearbyMatch(for device: WaterDevice) -> NearbyWater? {
-        if let boundUUID = ble.binding(for: device.id),
-           let exact = ble.nearby.first(where: { $0.id == boundUUID }) {
-            return exact
-        }
-        if !device.number.isEmpty {
-            return ble.nearby.first {
-                !$0.name.isEmpty && (
-                    $0.name.localizedCaseInsensitiveContains(device.number) ||
-                    device.number.localizedCaseInsensitiveContains($0.name)
-                )
-            }
-        }
-        return nil
-    }
-
-    private var currentMatch: NearbyWater? {
-        guard let device = currentDevice else { return nil }
-        return nearbyMatch(for: device)
-    }
-
     private var isCurrentConnected: Bool {
         guard let device = currentDevice else { return false }
         return ble.isReady && ble.connectedDeviceID == device.id
-    }
-
-    private var isBleBlocked: Bool {
-        ble.status.contains("请打开系统蓝牙") ||
-        ble.status.contains("允许蓝牙访问") ||
-        ble.status.contains("不支持 BLE")
     }
 
     private var remoteState: RemoteState {
@@ -245,32 +314,26 @@ private struct SignalBarsView: View {
                 break
             }
         }
-        if water.busy { return .connecting }
-        if isBleBlocked { return .unavailable }
-        if isCurrentConnected || currentMatch != nil { return .ready }
-        if ble.isScanning && !scanTimedOut { return .searching }
-        return .unavailable
+        if water.busy {
+            return ble.isScanning ? .searching : .connecting
+        }
+        return .ready
     }
 
     private var statusIndicator: (color: Color, text: String) {
-        if isBleBlocked {
-            return (.secondary, friendlyErrorMessage(ble.status))
-        }
         switch remoteState {
         case .noDevice:
             return (.secondary, "暂未绑定水表")
-        case .searching:
-            return (PureTheme.systemBlue, "搜寻中")
-        case .connecting:
-            return (PureTheme.systemBlue, water.status.isEmpty ? "连接中" : water.status)
         case .ready:
-            return (.green, isCurrentConnected ? "已连接" : "已就绪")
+            return isCurrentConnected ? (.green, "已连接") : (PureTheme.systemBlue, "已就绪")
+        case .searching:
+            return (PureTheme.systemBlue, "正在寻找水表")
+        case .connecting:
+            return (PureTheme.systemBlue, "正在连接并开水")
         case .active:
             return (PureTheme.warmRed, "正在出水")
         case .settling:
-            return (.orange, water.status.isEmpty ? "正在结算" : water.status)
-        case .unavailable:
-            return (.secondary, "未在附近，点击重试")
+            return (.orange, "正在结算退费")
         }
     }
 
@@ -280,6 +343,11 @@ private struct SignalBarsView: View {
             return !isCurrentConnected && !water.busy
         }
         return pending.stage != .settled && !water.busy
+    }
+
+    /// Reserved balance slot: displays parsed bill balance when available, otherwise placeholder `¥--.--`
+    private var walletBalanceDisplay: String {
+        extractBalanceText(from: water.bill) ?? "¥--.--"
     }
 
     var body: some View {
@@ -298,6 +366,7 @@ private struct SignalBarsView: View {
                 if needsRecoveryPill {
                     Button {
                         Haptics.impact(.medium)
+                        inlineHint = nil
                         Task { await water.recover() }
                     } label: {
                         HStack(spacing: 8) {
@@ -314,23 +383,24 @@ private struct SignalBarsView: View {
                                 .fill(Color.orange.opacity(0.12))
                         }
                     }
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 20)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
 
                 // Central Hero Control Area
                 centerControlSection
 
-                Spacer(minLength: 24)
+                Spacer(minLength: 20)
 
-                // Subtle bottom area (only a lightweight hint or retry shortcut when needed)
-                bottomAuxiliaryArea
-                    .padding(.bottom, 28)
+                // Minimalist Balance Bar at Bottom
+                balanceFooterBar
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
             }
 
             // Floating Auto-Dismissing Toast
             if let toastMessage {
-                FloatingToast(message: toastMessage)
+                FloatingToast(message: toastMessage, isWarning: toastIsWarning)
                     .padding(.top, 64)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(10)
@@ -341,10 +411,18 @@ private struct SignalBarsView: View {
             DeviceSwitcherSheet(
                 ble: ble,
                 water: water,
+                library: library,
                 onSelectDevice: { device in
+                    library.addOrSelect(device, serverDevices: water.devices)
                     water.select(device)
-                    UserDefaults.standard.set(device.id, forKey: PureTheme.lastDeviceKey)
-                    beginAutoScan(forceRestart: true)
+                    inlineHint = nil
+                },
+                onDeleteDevice: { device in
+                    let next = library.delete(device, serverDevices: water.devices)
+                    if let next {
+                        water.select(next)
+                    }
+                    inlineHint = nil
                 }
             )
             .presentationDetents([.medium, .large])
@@ -358,19 +436,15 @@ private struct SignalBarsView: View {
         .onAppear {
             selectDefaultDeviceIfNeeded()
             syncTimerState()
-            if currentDevice != nil {
-                beginAutoScan(forceRestart: false)
-            }
         }
         .onDisappear {
-            scanTimerTask?.cancel()
             toastTask?.cancel()
+        }
+        .task {
+            await water.refreshLastBill()
         }
         .onChange(of: water.devices) { _ in
             selectDefaultDeviceIfNeeded()
-            if currentDevice != nil && !isCurrentConnected && currentMatch == nil && !ble.isScanning {
-                beginAutoScan(forceRestart: false)
-            }
         }
         .onChange(of: water.pending?.stage) { _ in
             withAnimation(.spring(response: 0.45, dampingFraction: 0.84)) {
@@ -384,14 +458,10 @@ private struct SignalBarsView: View {
         }
         .onChange(of: water.errorMessage) { newError in
             guard let newError, !newError.isEmpty else { return }
-            showToast(friendlyErrorMessage(newError))
-            if newError.contains("连接超时") {
-                scanTimedOut = true
-            }
-        }
-        .onChange(of: currentMatch?.id) { matchID in
-            if matchID != nil {
-                scanTimedOut = false
+            let friendly = friendlyErrorMessage(newError)
+            withAnimation(.easeInOut(duration: 0.2)) {
+                inlineHint = friendly
+                inlineHintIsError = true
             }
         }
     }
@@ -400,7 +470,6 @@ private struct SignalBarsView: View {
 
     private var topNavigationBar: some View {
         HStack(alignment: .center) {
-            // Left: Room Switcher Capsule
             Button {
                 Haptics.impact(.light)
                 showDeviceSheet = true
@@ -434,7 +503,6 @@ private struct SignalBarsView: View {
 
             Spacer()
 
-            // Right: Minimal Profile Button
             Button {
                 Haptics.impact(.light)
                 showProfileSheet = true
@@ -458,7 +526,6 @@ private struct SignalBarsView: View {
     @ViewBuilder
     private var centerControlSection: some View {
         if remoteState == .noDevice {
-            // Empty Onboarding State when no water meter is bound
             VStack(spacing: 20) {
                 ZStack {
                     Circle()
@@ -473,47 +540,30 @@ private struct SignalBarsView: View {
                     Text("尚未绑定宿舍水表")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Text("扫描附近蓝牙水表或手动选择设备即可开始使用")
+                    Text("选择您的宿舍水表后即可一键控水")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
                 .padding(.horizontal, 36)
 
-                HStack(spacing: 12) {
-                    Button {
-                        Haptics.impact(.medium)
-                        showDeviceSheet = true
-                    } label: {
-                        Text("扫描附近水表")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 13)
-                            .background {
-                                Capsule(style: .continuous)
-                                    .fill(PureTheme.systemBlue)
-                            }
-                            .foregroundStyle(.white)
-                    }
-
-                    Button {
-                        Haptics.impact(.light)
-                        showDeviceSheet = true
-                    } label: {
-                        Text("手动选择设备")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 13)
-                            .background {
-                                Capsule(style: .continuous)
-                                    .fill(PureTheme.cardBackground)
-                            }
-                            .foregroundStyle(.primary)
-                    }
+                Button {
+                    Haptics.impact(.medium)
+                    showDeviceSheet = true
+                } label: {
+                    Text("添加水表")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 13)
+                        .background {
+                            Capsule(style: .continuous)
+                                .fill(PureTheme.systemBlue)
+                        }
+                        .foregroundStyle(.white)
                 }
             }
         } else {
-            VStack(spacing: 28) {
+            VStack(spacing: 22) {
                 // Single Minimal Status Dot
                 HStack(spacing: 7) {
                     Circle()
@@ -527,7 +577,6 @@ private struct SignalBarsView: View {
 
                 // Large Circular Hero Button
                 ZStack {
-                    // Outer soft breathing / pulsing halo
                     if remoteState == .searching || remoteState == .connecting || remoteState == .active || remoteState == .settling {
                         Circle()
                             .fill(haloColor.opacity(breathing ? 0.08 : 0.22))
@@ -550,9 +599,13 @@ private struct SignalBarsView: View {
                     .buttonStyle(ScalePressButtonStyle())
                     .disabled(water.busy && remoteState != .active)
                 }
-                .frame(width: 260, height: 260)
+                .frame(width: 256, height: 256)
                 .onAppear { startBreathingIfNeeded() }
                 .onChange(of: remoteState) { _ in startBreathingIfNeeded() }
+
+                // Lightweight Inline Hint below Button
+                inlineHintArea
+                    .frame(minHeight: 24)
             }
         }
     }
@@ -591,7 +644,7 @@ private struct SignalBarsView: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-        case .unavailable, .noDevice:
+        case .noDevice:
             return LinearGradient(
                 colors: [PureTheme.cardBackground, PureTheme.cardBackground],
                 startPoint: .top,
@@ -606,7 +659,7 @@ private struct SignalBarsView: View {
         case .ready: return PureTheme.systemBlue.opacity(0.28)
         case .searching, .connecting: return PureTheme.systemBlue.opacity(0.20)
         case .settling: return Color.orange.opacity(0.24)
-        case .unavailable, .noDevice: return Color.black.opacity(0.06)
+        case .noDevice: return Color.black.opacity(0.06)
         }
     }
 
@@ -649,7 +702,7 @@ private struct SignalBarsView: View {
                     .progressViewStyle(.circular)
                     .tint(.white)
                     .scaleEffect(1.2)
-                Text("正在连接水表…")
+                Text("正在连接并开水…")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white.opacity(0.95))
             }
@@ -663,45 +716,77 @@ private struct SignalBarsView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white.opacity(0.95))
             }
-        case .unavailable, .noDevice:
-            VStack(spacing: 10) {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 34, weight: .regular))
-                    .foregroundStyle(.secondary)
-                Text("未在附近")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text("点击重新搜寻")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+        case .noDevice:
+            EmptyView()
         }
     }
 
     @ViewBuilder
-    private var bottomAuxiliaryArea: some View {
-        if remoteState == .unavailable && currentDevice != nil && !isBleBlocked {
-            Button {
-                Haptics.impact(.medium)
-                Task { await water.start() }
-            } label: {
-                Text("直接尝试连接开水")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(PureTheme.systemBlue)
-            }
-            .frame(height: 32)
-        } else if remoteState == .active {
+    private var inlineHintArea: some View {
+        if remoteState == .active {
             Text("轻点上方按钮即可关阀并自动退费")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-                .frame(height: 32)
-        } else if remoteState == .connecting || remoteState == .settling {
-            Text("通信中，请保持 App 在前台")
+        } else if remoteState == .searching || remoteState == .connecting || remoteState == .settling {
+            Text("请保持 App 在前台")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-                .frame(height: 32)
+        } else if let hint = inlineHint, !hint.isEmpty {
+            HStack(spacing: 5) {
+                if inlineHintIsError {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.footnote)
+                }
+                Text(hint)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+            }
+            .foregroundStyle(inlineHintIsError ? Color.orange : Color.secondary)
+            .padding(.horizontal, 28)
+            .transition(.opacity)
         } else {
-            Color.clear.frame(height: 32)
+            Text("靠近水表后轻点即可一键开水")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: Bottom Minimalist Balance Bar
+
+    private var balanceFooterBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("账户余额")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(walletBalanceDisplay)
+                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+
+            Spacer()
+
+            Button {
+                Haptics.impact(.light)
+                showToast("请前往官方客户端进行充值", isWarning: false)
+            } label: {
+                Text("充值")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PureTheme.systemBlue)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background {
+                        Capsule(style: .continuous)
+                            .fill(PureTheme.systemBlue.opacity(0.10))
+                    }
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(PureTheme.cardBackground)
         }
     }
 
@@ -711,54 +796,30 @@ private struct SignalBarsView: View {
         switch remoteState {
         case .active:
             Haptics.impact(.heavy)
+            inlineHint = nil
             Task { await water.stop() }
-        case .ready, .searching:
+        case .ready:
             Haptics.impact(.medium)
+            inlineHint = nil
+            inlineHintIsError = false
             if let device = currentDevice {
                 water.select(device)
                 UserDefaults.standard.set(device.id, forKey: PureTheme.lastDeviceKey)
             }
             Task { await water.start() }
-        case .unavailable:
-            Haptics.impact(.light)
-            beginAutoScan(forceRestart: true)
         case .settling:
             Haptics.impact(.medium)
+            inlineHint = nil
             Task { await water.recover() }
-        case .connecting, .noDevice:
+        case .searching, .connecting, .noDevice:
             break
         }
     }
 
     private func selectDefaultDeviceIfNeeded() {
-        guard water.selected == nil else { return }
-        let savedID = UserDefaults.standard.string(forKey: PureTheme.lastDeviceKey)
-        if let savedID, let matched = water.devices.first(where: { $0.id == savedID }) {
-            water.select(matched)
-        } else if let first = water.devices.first {
-            water.select(first)
-        }
-    }
-
-    private func beginAutoScan(forceRestart: Bool) {
-        guard currentDevice != nil, !isCurrentConnected, water.pending == nil else { return }
-        if forceRestart && ble.isScanning {
-            ble.stopScanning()
-        }
-        scanTimedOut = false
-        if !ble.isScanning {
-            ble.startScanning()
-        }
-        scanTimerTask?.cancel()
-        scanTimerTask = Task {
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            if Task.isCancelled { return }
-            if !isCurrentConnected && currentMatch == nil && !water.busy && water.pending == nil {
-                ble.stopScanning()
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    scanTimedOut = true
-                }
-            }
+        if let active = currentDevice, water.selected?.id != active.id {
+            water.select(active)
+            library.selectedDeviceID = active.id
         }
     }
 
@@ -781,6 +842,7 @@ private struct SignalBarsView: View {
             if flowStartedAt == nil {
                 flowStartedAt = pending.updatedAt
             }
+            inlineHint = nil
         } else if water.pending == nil || water.pending?.stage == .settled {
             flowStartedAt = nil
         }
@@ -798,14 +860,15 @@ private struct SignalBarsView: View {
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
-    private func showToast(_ text: String) {
+    private func showToast(_ text: String, isWarning: Bool = true) {
         guard !text.isEmpty else { return }
         toastTask?.cancel()
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            toastIsWarning = isWarning
             toastMessage = text
         }
         toastTask = Task {
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
             if Task.isCancelled { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 toastMessage = nil
@@ -822,35 +885,42 @@ private struct ScalePressButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - 2. Device Switcher & Management Sheet
+// MARK: - 2. Device Switcher & Unified Meter Picker Sheet
 
 @MainActor struct DeviceSwitcherSheet: View {
     @ObservedObject var ble: WaterBleManager
     @ObservedObject var water: HotWaterController
+    @ObservedObject var library: MeterLibraryStore
     let onSelectDevice: (WaterDevice) -> Void
+    let onDeleteDevice: (WaterDevice) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var showScanner = false
-    @State private var showManualEntry = false
-    @State private var manualID = ""
-    @State private var manualWayID = ""
+    @State private var showMeterPicker = false
+
+    private var displayedDevices: [WaterDevice] {
+        library.visibleDevices(from: water.devices)
+    }
 
     private var selectedDevice: WaterDevice? {
-        water.selected ?? water.devices.first
+        library.activeDevice(from: water.devices, pending: water.pending)
+    }
+
+    private func canDelete(_ device: WaterDevice) -> Bool {
+        !water.busy && water.pending?.context.device.id != device.id
     }
 
     var body: some View {
         NavigationStack {
             List {
-                // Common Devices Section
-                Section {
-                    if water.devices.isEmpty {
-                        Text("暂无常用设备，可点击右上角刷新或下方手动添加")
+                // Common Devices Section (deduplicated + swipe/context delete)
+                Section("常用设备") {
+                    if displayedDevices.isEmpty {
+                        Text("暂无常用设备，请点击下方“添加水表”选择")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 6)
                     } else {
-                        ForEach(water.devices) { device in
+                        ForEach(displayedDevices) { device in
                             let isSelected = selectedDevice?.id == device.id
                             let parts = parseMeterName(device.name.isEmpty ? device.id : device.name)
 
@@ -892,6 +962,18 @@ private struct ScalePressButtonStyle: ButtonStyle {
                                 .contentShape(Rectangle())
                             }
                             .disabled(water.busy)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                if canDelete(device) {
+                                    Button(role: .destructive) {
+                                        Haptics.impact(.medium)
+                                        withAnimation {
+                                            onDeleteDevice(device)
+                                        }
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
+                            }
                             .contextMenu {
                                 if !device.number.isEmpty {
                                     Button {
@@ -905,75 +987,32 @@ private struct ScalePressButtonStyle: ButtonStyle {
                                 } label: {
                                     Label("复制设备 ID", systemImage: "number")
                                 }
+                                if canDelete(device) {
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        Haptics.impact(.medium)
+                                        withAnimation {
+                                            onDeleteDevice(device)
+                                        }
+                                    } label: {
+                                        Label("删除水表", systemImage: "trash")
+                                    }
+                                }
                             }
                         }
                     }
-                } header: {
-                    Text("常用设备")
                 }
 
-                // Merged Management Actions Section
+                // Single Unified Entry for Adding / Picking a Meter
                 Section {
                     Button {
                         Haptics.impact(.light)
-                        showScanner = true
+                        showMeterPicker = true
                     } label: {
-                        Label("扫描并绑定附近水表", systemImage: "dot.radiowaves.left.and.right")
+                        Label("添加水表", systemImage: "plus.circle.fill")
+                            .font(.body.weight(.medium))
                             .foregroundStyle(PureTheme.systemBlue)
                     }
-
-                    Button {
-                        Haptics.impact(.light)
-                        withAnimation { showManualEntry.toggle() }
-                    } label: {
-                        Label("手动选择服务端设备", systemImage: "slider.horizontal.3")
-                            .foregroundStyle(.primary)
-                    }
-
-                    if showManualEntry {
-                        VStack(alignment: .leading, spacing: 10) {
-                            TextField("deviceInfId", text: $manualID)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.subheadline.monospaced())
-                            Divider()
-                            TextField("deviceWayId（billType）", text: $manualWayID)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.subheadline.monospaced())
-
-                            Button {
-                                Haptics.impact(.medium)
-                                let device = WaterDevice(
-                                    id: manualID.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    wayID: manualWayID.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    name: "手动水表"
-                                )
-                                onSelectDevice(device)
-                                dismiss()
-                            } label: {
-                                Text("设为当前水表")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .background {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(PureTheme.systemBlue)
-                                    }
-                                    .foregroundStyle(.white)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(
-                                manualID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                                manualWayID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                                water.busy
-                            )
-                            .padding(.top, 4)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                } header: {
-                    Text("设备管理")
                 }
             }
             .listStyle(.insetGrouped)
@@ -993,54 +1032,139 @@ private struct ScalePressButtonStyle: ButtonStyle {
                     Button("完成") { dismiss() }
                 }
             }
-            .navigationDestination(isPresented: $showScanner) {
-                NearbyScannerView(ble: ble, device: selectedDevice)
+            .navigationDestination(isPresented: $showMeterPicker) {
+                MeterPickerView(
+                    ble: ble,
+                    water: water,
+                    library: library,
+                    currentDevice: selectedDevice,
+                    onPickDevice: { device in
+                        onSelectDevice(device)
+                        dismiss()
+                    },
+                    onBindNearby: { row in
+                        if let matched = matchServerDevice(for: row) {
+                            ble.bind(row.id, to: matched.id)
+                            onSelectDevice(matched)
+                        } else if let target = selectedDevice {
+                            ble.bind(row.id, to: target.id)
+                            onSelectDevice(target)
+                        }
+                        dismiss()
+                    }
+                )
             }
+        }
+    }
+
+    private func matchServerDevice(for row: NearbyWater) -> WaterDevice? {
+        guard !row.name.isEmpty else { return nil }
+        return library.allPickableDevices(from: water.devices).first { device in
+            (!device.number.isEmpty && (row.name.localizedCaseInsensitiveContains(device.number) || device.number.localizedCaseInsensitiveContains(row.name))) ||
+            (!device.name.isEmpty && row.name.localizedCaseInsensitiveContains(device.name))
         }
     }
 }
 
-@MainActor struct NearbyScannerView: View {
+@MainActor struct MeterPickerView: View {
     @ObservedObject var ble: WaterBleManager
-    let device: WaterDevice?
+    @ObservedObject var water: HotWaterController
+    @ObservedObject var library: MeterLibraryStore
+    let currentDevice: WaterDevice?
+    let onPickDevice: (WaterDevice) -> Void
+    let onBindNearby: (NearbyWater) -> Void
+
+    @State private var search = ""
+    @State private var showManualInput = false
+    @State private var manualID = ""
+    @State private var manualWayID = ""
+
+    private var filteredDevices: [WaterDevice] {
+        let all = library.allPickableDevices(from: water.devices)
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return all }
+        return all.filter {
+            $0.name.localizedCaseInsensitiveContains(query) ||
+            $0.number.localizedCaseInsensitiveContains(query) ||
+            $0.id.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var filteredNearby: [NearbyWater] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return ble.nearby }
+        return ble.nearby.filter {
+            $0.name.localizedCaseInsensitiveContains(query) ||
+            $0.peripheralName.localizedCaseInsensitiveContains(query) ||
+            $0.id.uuidString.localizedCaseInsensitiveContains(query)
+        }
+    }
 
     var body: some View {
         List {
-            Section {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(device.map { "当前绑定目标：\($0.name.isEmpty ? $0.id : $0.name)" } ?? "请先选择服务端水表")
-                            .font(.subheadline.weight(.medium))
-                        Text(ble.status)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            // Room / Building Device List (Direct Tap to Bind & Switch)
+            if !filteredDevices.isEmpty {
+                Section("可选宿舍水表") {
+                    ForEach(filteredDevices) { device in
+                        let parts = parseMeterName(device.name.isEmpty ? device.id : device.name)
+                        let isCurrent = currentDevice?.id == device.id
+                        Button {
+                            Haptics.impact(.medium)
+                            onPickDevice(device)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(parts.room)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if let area = parts.area {
+                                            Text(area)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    if !device.number.isEmpty {
+                                        Text(device.number)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                if isCurrent {
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(PureTheme.systemBlue)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .disabled(water.busy)
                     }
-                    Spacer()
-                    Button(ble.isScanning ? "停止" : "扫描") {
-                        Haptics.impact(.light)
-                        if ble.isScanning { ble.stopScanning() } else { ble.startScanning() }
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(PureTheme.systemBlue)
                 }
             }
 
-            Section("发现的水表") {
-                if ble.nearby.isEmpty {
+            // Nearby Bluetooth Meters (Direct Tap to Bind & Return Home)
+            Section {
+                if filteredNearby.isEmpty {
                     HStack(spacing: 10) {
                         if ble.isScanning { ProgressView().controlSize(.small) }
-                        Text(ble.isScanning ? "正在搜索附近蓝牙水表…" : "未发现水表，点击上方重新扫描")
+                        Text(ble.isScanning ? "正在搜索附近蓝牙水表…" : "附近暂未发现可绑定的蓝牙水表")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 4)
                 } else {
-                    ForEach(ble.nearby) { row in
-                        let isBound = device.map { ble.binding(for: $0.id) == row.id } ?? false
+                    ForEach(filteredNearby) { row in
+                        let isBound = currentDevice.map { ble.binding(for: $0.id) == row.id } ?? false
                         Button {
-                            guard let deviceID = device?.id else { return }
                             Haptics.impact(.medium)
-                            ble.bind(row.id, to: deviceID)
+                            onBindNearby(row)
                         } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -1061,7 +1185,7 @@ private struct ScalePressButtonStyle: ButtonStyle {
                                 Text("\(row.rssi) dBm")
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
-                                    .frame(minWidth: 50, alignment: .trailing)
+                                    .frame(minWidth: 48, alignment: .trailing)
 
                                 if isBound {
                                     Image(systemName: "checkmark")
@@ -1071,20 +1195,72 @@ private struct ScalePressButtonStyle: ButtonStyle {
                             }
                             .contentShape(Rectangle())
                         }
-                        .disabled(device == nil)
-                        .contextMenu {
-                            Button {
-                                UIPasteboard.general.string = row.name
-                            } label: {
-                                Label("复制广播名称", systemImage: "doc.on.doc")
-                            }
-                        }
+                        .disabled(currentDevice == nil && water.devices.isEmpty)
                     }
                 }
+            } header: {
+                HStack {
+                    Text("附近蓝牙水表")
+                    Spacer()
+                    Button(ble.isScanning ? "停止" : "重新扫描") {
+                        Haptics.impact(.light)
+                        if ble.isScanning { ble.stopScanning() } else { ble.startScanning() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(PureTheme.systemBlue)
+                }
+            }
+
+            // Discreet Fallback for Manual Server ID Input
+            Section {
+                DisclosureGroup("通过设备 ID 添加", isExpanded: $showManualInput) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextField("deviceInfId", text: $manualID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline.monospaced())
+                        Divider()
+                        TextField("deviceWayId（billType）", text: $manualWayID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline.monospaced())
+
+                        Button {
+                            Haptics.impact(.medium)
+                            let device = WaterDevice(
+                                id: manualID.trimmingCharacters(in: .whitespacesAndNewlines),
+                                wayID: manualWayID.trimmingCharacters(in: .whitespacesAndNewlines),
+                                name: "宿舍水表"
+                            )
+                            onPickDevice(device)
+                        } label: {
+                            Text("确认添加并切换")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(PureTheme.systemBlue)
+                                }
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(
+                            manualID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            manualWayID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            water.busy
+                        )
+                        .padding(.top, 4)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("附近水表")
+        .searchable(text: $search, prompt: "搜索楼栋、房号或水表编号")
+        .navigationTitle("选择水表")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             if !ble.isScanning { ble.startScanning() }
@@ -1207,7 +1383,7 @@ private struct ScalePressButtonStyle: ButtonStyle {
                     Text("账单与交易")
                 }
 
-                // Developer Diagnostics Section (all raw codes & logs live here)
+                // Developer Diagnostics Section
                 Section("开发者选项") {
                     Button {
                         showDebugLogs = true
@@ -1368,7 +1544,6 @@ private struct ScalePressButtonStyle: ButtonStyle {
 
             ScrollView {
                 VStack(spacing: 32) {
-                    // Airy Brand Header (no duplicate navigation bar title)
                     VStack(spacing: 14) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -1393,10 +1568,8 @@ private struct ScalePressButtonStyle: ButtonStyle {
                     }
                     .padding(.top, 56)
 
-                    // Flattened Native Grouped Input Group (no outer card title or nested borders)
                     VStack(spacing: 14) {
                         VStack(spacing: 0) {
-                            // Phone Input
                             HStack(spacing: 12) {
                                 Image(systemName: "phone")
                                     .foregroundStyle(focusedField == .phone ? PureTheme.systemBlue : Color.secondary)
@@ -1412,7 +1585,6 @@ private struct ScalePressButtonStyle: ButtonStyle {
 
                             Divider().padding(.leading, 48)
 
-                            // Code Input with Inline "获取验证码" Text Button
                             HStack(spacing: 12) {
                                 Image(systemName: "number")
                                     .foregroundStyle(focusedField == .code ? PureTheme.systemBlue : Color.secondary)
@@ -1446,7 +1618,6 @@ private struct ScalePressButtonStyle: ButtonStyle {
                         }
                         .disabled(busy)
 
-                        // Vibrant Standard System Blue Primary Button
                         Button {
                             focusedField = nil
                             Haptics.impact(.medium)
@@ -1473,7 +1644,6 @@ private struct ScalePressButtonStyle: ButtonStyle {
                 .padding(.bottom, 32)
             }
 
-            // Natural-language Floating Error Toast (no raw code=xxx msg=xxx exposed)
             if let toastMessage {
                 FloatingToast(message: toastMessage)
                     .padding(.top, 16)
